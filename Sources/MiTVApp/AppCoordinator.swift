@@ -61,6 +61,17 @@ final class AppCoordinator: NSObject {
     /// 未连接时拖入的文件：先记下，连上后自动入队（旧实现直接丢弃，用户白拖一趟）
     private var pendingDropURLs: [URL] = []
 
+    // MARK: 启动没连上时的自动重连
+
+    /// 本次会话是否已成功连过：此后掉线由心跳接管退避重连，这里不再插手
+    private var heartbeatOwnsConnection = false
+    /// 启动自动重连在途（正在退避等待下一次重试，或正在重试）
+    private var autoReconnect = false
+    private var reconnectAttempt = 0
+    private var reconnectWork: DispatchWorkItem?
+    /// 与心跳同一套退避节奏（5s/15s/30s/60s/120s 封顶）
+    private static let reconnectDelays: [TimeInterval] = [5, 15, 30, 60, 120]
+
     // MARK: 「删除前先下载」持久化（退出重启后批次完成仍要执行删除，否则用户意图丢失）
 
     private struct PendingDeleteEntry: Codable { var path: String; var name: String; var size: Int64 }
@@ -183,6 +194,13 @@ final class AppCoordinator: NSObject {
         queue.onUploadFallback = { [weak self] _, _ in
             self?.showToast("指定的位置已不在电视上，文件已放到电视根目录")
         }
+        // 暂存副本随队列条目走：条目清空/移除后，图库导出的那份副本再无用途（图库始终有原件）
+        queue.onItemsRemoved = { [weak self] items in
+            self?.staging.discard(items.map { $0.localPath })
+        }
+        // 启动清扫暂存区：上次会话遗留的孤儿副本 + 已完成项的副本（已送达电视）。
+        // 未终结项（排队/暂停/失败/取消）引用的副本保留——重启续传/失败重试还要用
+        staging.purgeOrphans(keeping: Set(queue.snapshot().filter { $0.phase != .completed }.map { $0.localPath }))
         loadPendingDeletes()
         heartbeat.onStatus = { [weak self] status in self?.handleHeartbeat(status) }
 
@@ -192,6 +210,9 @@ final class AppCoordinator: NSObject {
         updateStatusBar() // 启动即渲染状态栏（构建号从首帧可见，不等连接完成）
 
         if let endpoint = store.endpoint, store.state.onboardingDone {
+            // 首次连上之前一切传输等待：启动那几秒里拖入的文件不得抢在探测前面，
+            // 对着离线的电视逐个等满超时再判失败（恢复的旧条目在 QueueService.init 里已同样挂起）
+            queue.autoPauseForDisconnect()
             connect(endpoint: endpoint, silent: true)
         } else {
             showOnboarding()
@@ -205,6 +226,7 @@ final class AppCoordinator: NSObject {
 
     /// 退出前：停调度 + 强制原子写队列（重启后断点续传）
     func prepareForTermination() {
+        cancelAutoReconnect()
         heartbeat.stop()
         queue.suspendForShutdown()
     }
@@ -327,8 +349,19 @@ final class AppCoordinator: NSObject {
     }
 
     private func capsuleTapped() {
+        // 正在连接时重复点击不再走 connect（它会被 connecting 守卫弹回 (false, nil)，
+        // 旧实现把这当成失败弹「还是连不上」误导用户）
+        guard !connecting else { return }
         if store.endpoint == nil || !store.state.onboardingDone {
             showOnboarding()
+        } else if autoReconnect {
+            // 启动自动重连在途（心跳尚未接管，不能走 checkNow）：退避等待中点一下立刻重试；
+            // 正在重试途中则忽略
+            if reconnectWork != nil {
+                reconnectWork?.cancel()
+                reconnectWork = nil
+                if let ep = store.endpoint { connect(endpoint: ep) }
+            }
         } else if case .lost = heartbeatStatus {
             heartbeat.checkNow()
         } else if heartbeatStatus == .off, let ep = store.endpoint {
@@ -418,6 +451,10 @@ final class AppCoordinator: NSObject {
             self.connecting = false
             switch result {
             case .success(let caps):
+                // 连上了：启动自动重连收尾。黄条、断线暂停的恢复由心跳 .connected 的状态变更统一处理
+                // （首次 .off → .connected 必然触发 handleHeartbeat）
+                cancelAutoReconnect()
+                heartbeatOwnsConnection = true
                 self.store.update {
                     $0.endpoint = endpoint
                     $0.capabilities = caps
@@ -440,11 +477,64 @@ final class AppCoordinator: NSObject {
                 self.catchUpPendingDeletes()
                 completion?(true, nil)
             case .failure(let error):
-                self.heartbeatStatus = .off
+                if onboarding == nil, !heartbeatOwnsConnection,
+                   store.endpoint != nil, store.state.onboardingDone {
+                    // 已配过电视、还没连上过：进入自动重连（黄条 + 退避重试 + 队列挂起）
+                    scheduleAutoReconnect()
+                } else if !heartbeatOwnsConnection {
+                    // 首次向导里连不上：用户正在手动重试，不叠加后台自动重连。
+                    // （心跳已接管时状态归心跳，这里不动）
+                    self.heartbeatStatus = .off
+                }
                 self.refreshHeader()
+                self.updateStatusBar()
                 completion?(false, error.localizedDescription)
             }
         }
+    }
+
+    /// 启动时没连上电视：进入「黄条 + 退避重试 + 队列挂起」。
+    /// 心跳只在首连成功后才接管掉线重连，在那之前没有任何东西会再试——旧实现停在
+    /// 「连接不上 · 点此重连」不再动，这期间拖入的文件还会逐个等满超时判失败
+    /// （上轮 A1 只兜住了启动恢复的旧条目，没兜住启动后新拖入的）
+    private func scheduleAutoReconnect() {
+        guard reconnectWork == nil, !connecting, store.endpoint != nil else { return }
+        autoReconnect = true
+        let delay = Self.reconnectDelays[min(reconnectAttempt, Self.reconnectDelays.count - 1)]
+        reconnectAttempt += 1
+        // 未连接期间的外观与队列状态：黄条 + 胶囊「正在重试（第 N 次）」+ 队列挂起（新入队项等待连接）
+        self.heartbeatStatus = .lost(attempt: reconnectAttempt)
+        self.yellowBannerUp = true
+        self.banner.show("电视连接不上 · 正在重试（第 \(reconnectAttempt) 次）… 文件已自动暂停")
+        self.queue.autoPauseForDisconnect()
+        self.refreshHeader()
+        self.updateStatusBar()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.reconnectWork = nil
+            guard let endpoint = self.store.endpoint else { return }
+            self.connect(endpoint: endpoint, silent: true)
+        }
+        reconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// 结束启动自动重连（连上 / 向导接管 / 退出）。返回它此前是否在途
+    @discardableResult
+    private func cancelAutoReconnect() -> Bool {
+        let wasActive = autoReconnect
+        autoReconnect = false
+        reconnectAttempt = 0
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        return wasActive
+    }
+
+    /// 向导关闭后若仍未连上（已配过电视、心跳还没接管）→ 回到自动重连
+    private func resumeAutoReconnectIfNeeded() {
+        guard onboarding == nil, !heartbeatOwnsConnection, heartbeatStatus != .connected,
+              store.endpoint != nil, store.state.onboardingDone else { return }
+        scheduleAutoReconnect()
     }
 
     private func handleHeartbeat(_ status: HeartbeatService.Status) {
@@ -456,6 +546,9 @@ final class AppCoordinator: NSObject {
                 banner.hide()
                 queue.autoResumeAfterReconnect()
                 showToast("电视已重新连接")
+                // 断线期间失败的缩略图允许重试；浏览页停在错误空态的目录自动重读
+                files.resetThumbnailFailures()
+                if mode == .browser { browserView.reloadAfterReconnect() }
             }
             // 心跳自动重连也是「下次连接」：删除失败保留的登记必须在这里续删，
             // 否则 toast 承诺的自动重试只在重启/手动重连时兑现
@@ -482,9 +575,6 @@ final class AppCoordinator: NSObject {
             header.capsule.setLook(.off, store.endpoint == nil ? "未连接电视 · 点此连接" : "\(name) · 连接不上 · 点此重连")
         }
         header.locationChip.setTarget(store.state.customUploadDir)
-        if mode == .browser, heartbeatStatus == .off, store.endpoint != nil {
-            // 掉线时浏览态停留但列表不可操作（由浏览器自己展示空态）
-        }
     }
 
     // MARK: - 入队
@@ -511,7 +601,8 @@ final class AppCoordinator: NSObject {
             return
         }
         guard store.endpoint != nil, store.state.onboardingDone else {
-            pendingDropURLs = urls
+            // 追加而非覆盖：连上之前连续拖两次，前一次的待发清单不能被后一次冲掉
+            pendingDropURLs.append(contentsOf: urls)
             showToast("先连接电视，连上后自动发送这些文件")
             showOnboarding()
             return
@@ -666,10 +757,19 @@ final class AppCoordinator: NSObject {
 
     func showOnboarding() {
         guard onboarding == nil else { return }
+        // 向导在场 = 用户亲手驱动连接：暂停后台自动重连（否则后台重试会和向导里的「连接」
+        // 抢同一次连接流程），它留下的黄条与「重试中」外观一并收起
+        if cancelAutoReconnect() {
+            if yellowBannerUp { yellowBannerUp = false; banner.hide() }
+            if !heartbeatOwnsConnection { heartbeatStatus = .off }
+            refreshHeader()
+        }
         let overlay = OnboardingOverlay(coordinator: self)
         onboarding = overlay
         overlay.present(in: rootDrop) { [weak self] in
             self?.onboarding = nil
+            // 向导关了还没连上（已配过电视）→ 回到自动重连
+            self?.resumeAutoReconnectIfNeeded()
         }
     }
 

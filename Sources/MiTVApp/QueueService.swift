@@ -8,8 +8,6 @@ import Foundation
 /// - 断线：autoPauseForDisconnect / autoResumeAfterReconnect 由 HeartbeatService 驱动
 final class QueueService {
 
-    enum HoldReason: Equatable { case none, user, disconnected }
-
     // MARK: 注入
 
     private let engineProvider: () -> TransferEngine
@@ -27,6 +25,9 @@ final class QueueService {
     var onBatchCompleted: ((_ batchId: String, _ completed: Int, _ failed: Int) -> Void)?
     /// 指定目录上传时已失效、降级回根目录后回调（主队列，每批至多一次；供 toast 告知，设计稿 v2 §6.3/D6）
     var onUploadFallback: ((_ batchId: String, _ dir: String) -> Void)?
+    /// 条目离开队列（清空已完成 / 单项移除）后回调（主队列）：只带「本地文件已无任何剩余项引用」
+    /// 的条目——暂存区据此回收图库导出的副本；同一文件被多项引用时，最后一项离开才回调
+    var onItemsRemoved: (([QueueItem]) -> Void)?
 
     /// 全局指定目录（「存放位置 = 指定位置」）：nil = 智能分类（AppCoordinator 注入 TVStore 快照，设计稿 v2 §6.1）
     var targetDirProvider: (() -> String?)?
@@ -38,7 +39,17 @@ final class QueueService {
     private var handles: [String: TransferHandle] = [:]
     private var batchNotified: Set<String> = []
     private var schedulerHalted = false
-    private var hold: HoldReason = .none
+    /// 两种互相独立的「不派新任务」原因。旧实现是单枚举 hold：断线会把用户的「全部暂停」
+    /// 覆盖掉、重连又清成 none（用户的整体暂停被一次断线重连悄悄解除）；断线期间点
+    /// 「全部继续」则会把断线 hold 一并清掉，对着离线的电视起传。
+    /// - userHold：用户点了「全部暂停」。只被「全部继续」清除，断线/重连都动不了它
+    /// - disconnected：断线（心跳判掉线 / 启动后尚未连上）。任何一次连接就绪清除
+    private var userHold = false
+    private var disconnected = false
+    /// 整体暂停期间用户单独点过「继续/重试」的项：这是对单项的明确授权，不受 userHold 约束照常起传
+    /// （旧实现被 hold 卡成「排队中」永不开始）。标记跟着项走完整个生命周期——起传后仍保留，
+    /// 这样断线把它自动暂停后，重连时它还能照常恢复；项终结 / 被再次暂停或取消 / 移除 / 整体暂停时清除
+    private var releasedIDs: Set<String> = []
     /// 已发过降级告知的批次（每批至多一次，防整批降级时 toast 刷屏）
     private var fallbackNotifiedBatches: Set<String> = []
     private var lastPersistAt = Date.distantPast
@@ -88,7 +99,7 @@ final class QueueService {
             // 恢复项先等连接就绪再调度（协调器连接成功后 connectionReady() 放行）：
             // 上次退出常因电视关机/断线，此刻直接跑只会对 stale endpoint 逐项判失败，
             // 也与能力探测并发争抢嵌入式服务器的有限连接（review A1）
-            hold = .disconnected
+            disconnected = true
             stateQ.async { [weak self] in
                 self?.notifyChange()
             }
@@ -168,7 +179,7 @@ final class QueueService {
         stateQ.sync {
             // 跨批次互斥：未终结下载项已占用的本地路径不可复用（截断式下载会互相毁掉）
             // 大小写不敏感比较：IMG.jpg 在传时，img.jpg 新批次必须顺延
-            let inflight = Set(items.filter { $0.direction == .download && !$0.phase.isTerminal }.map { $0.localPath.lowercased() })
+            var inflight = Set(items.filter { $0.direction == .download && !$0.phase.isTerminal }.map { $0.localPath.lowercased() })
             for i in created.indices {
                 if inflight.contains(created[i].localPath.lowercased()) {
                     var unique = (created[i].localPath as NSString).lastPathComponent
@@ -186,6 +197,10 @@ final class QueueService {
                         k += 1
                     }
                 }
+                // 本批已定名的路径即刻占位：旧实现只查不写，顺延出来的名字可能正是同批兄弟项
+                // 自己的名字——它不与在途项冲突、不会改名，两项就写同一个本地文件
+                //（在途 IMG.jpg/IMG (2).jpg + 本批 IMG.jpg/IMG (3).jpg → 本批两项都落 IMG (3).jpg）
+                inflight.insert(created[i].localPath.lowercased())
             }
             items.append(contentsOf: created)
             persistLocked(force: true)
@@ -204,7 +219,8 @@ final class QueueService {
 
     func pauseAllByUser() {
         stateQ.sync {
-            hold = .user
+            userHold = true
+            releasedIDs.removeAll() // 整体暂停 = 撤销此前对单项的全部放行
             for i in items.indices where items[i].isBusy {
                 let before = items[i].phase
                 items[i] = QueueStateMachine.apply(.userPause, to: items[i])
@@ -218,9 +234,9 @@ final class QueueService {
 
     func resumeAllByUser() {
         stateQ.sync {
-            // 用户点「全部继续」= 明确意图，无论 hold 处于 .user / .disconnected / .none 都生效
-            // （旧实现 guard hold == .user：断线流程覆盖 hold 后按钮永久失效，review D8）
-            hold = .none
+            // 「全部继续」只解除用户暂停。仍处于断线（disconnected）时项回到 queued 等重连——
+            // 不得对离线的电视起传（旧实现把断线 hold 一并清成 none，断线期间点它 = 逐项超时判失败）
+            userHold = false
             for i in items.indices where items[i].phase == .paused {
                 items[i] = QueueStateMachine.apply(.resume, to: items[i])
             }
@@ -230,11 +246,12 @@ final class QueueService {
         }
     }
 
-    /// 断线：整体暂停（autoPaused 标记，重连后自动恢复），不再开新任务
+    /// 断线（心跳判掉线 / 启动后尚未连上）：整体暂停（autoPaused 标记，重连后自动恢复），不再开新任务。
+    /// 不动 userHold：用户的整体暂停与断线是两件独立的事
     func autoPauseForDisconnect() {
         stateQ.sync {
-            guard hold != .disconnected else { return }
-            hold = .disconnected
+            guard !disconnected else { return }
+            disconnected = true
             for i in items.indices where items[i].isBusy {
                 let before = items[i].phase
                 items[i] = QueueStateMachine.apply(.autoPause, to: items[i])
@@ -249,18 +266,18 @@ final class QueueService {
     /// 重连成功（心跳驱动）：恢复因断线暂停的任务。仅断线流程置过 hold 才生效
     func autoResumeAfterReconnect() { connectionReady(onlyIfHeld: true) }
 
-    /// 连接就绪（首连成功/手动重连/引擎切换后重连）：放行启动恢复的等待项 +
-    /// 恢复断线暂停 + 自动重试连接类失败项。只解除 .disconnected——
-    /// 用户「全部暂停」（hold=.user）不得被重连悄悄解除
+    /// 连接就绪（首连成功/手动重连/启动自动重连成功/引擎切换后重连）：放行启动恢复的等待项 +
+    /// 恢复断线暂停 + 自动重试连接类失败项。只解除 disconnected——
+    /// 用户「全部暂停」（userHold）不得被重连悄悄解除
     func connectionReady() { connectionReady(onlyIfHeld: false) }
 
     private func connectionReady(onlyIfHeld: Bool) {
         stateQ.sync {
-            let wasDisconnected = hold == .disconnected
+            let wasDisconnected = disconnected
             if onlyIfHeld {
                 guard wasDisconnected else { return }
             }
-            if wasDisconnected { hold = .none }
+            disconnected = false
             for i in items.indices {
                 if wasDisconnected, items[i].phase == .paused, items[i].autoPaused {
                     items[i] = QueueStateMachine.apply(.resume, to: items[i])
@@ -287,9 +304,11 @@ final class QueueService {
     /// 清空已完成/已取消/已失败
     func clearFinished() {
         stateQ.sync {
+            let removed = items.filter { $0.phase.isTerminal }
             items.removeAll { $0.phase.isTerminal }
             persistLocked(force: true)
             notifyChange()
+            reportUnreferenced(removed)
         }
     }
 
@@ -298,10 +317,24 @@ final class QueueService {
             guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
             if items[idx].isBusy { handles[id]?.cancel() }
             handles[id] = nil
+            releasedIDs.remove(id)
+            let removed = [items[idx]]
             items.remove(at: idx)
             persistLocked(force: true)
             notifyChange()
+            // 移除占用槽位的项后，空出的槽位立即派给排队项（引擎稍后对已移除项的回报会被忽略，
+            // 不会再触发调度）
+            scheduleIfNeeded()
+            reportUnreferenced(removed)
         }
+    }
+
+    /// 离开队列的条目里，本地文件已无任何剩余项引用的 → 主队列回调（暂存区据此回收副本）
+    private func reportUnreferenced(_ removed: [QueueItem]) {
+        let stillUsed = Set(items.map { $0.localPath })
+        let orphaned = removed.filter { !stillUsed.contains($0.localPath) }
+        guard !orphaned.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in self?.onItemsRemoved?(orphaned) }
     }
 
     // MARK: 事件应用（stateQ 上执行）
@@ -317,6 +350,10 @@ final class QueueService {
                     // 否则「删除前先下载」的批次重试成功后不会再触发删除
                     batchNotified.remove(items[idx].batchId)
                 }
+                // 用户对单项的「继续/重试」是明确意图：整体暂停期间也照常起传；
+                // 再次暂停/取消则撤销放行
+                if event == .resume || event == .retry { releasedIDs.insert(id) }
+                if event == .userPause || event == .userCancel { releasedIDs.remove(id) }
                 if cancelHandle { handles[id]?.cancel() }
                 persistLocked(force: true)
                 notifyChange()
@@ -329,11 +366,12 @@ final class QueueService {
 
     private func scheduleIfNeeded() {
         // 仅在 stateQ 上调用
-        guard !schedulerHalted, hold == .none else { return }
+        guard !schedulerHalted, !disconnected else { return }
         let busy = items.filter { $0.phase == .connecting || $0.phase == .running }.count
         var slots = concurrency - busy
         guard slots > 0 else { return }
-        for i in items.indices where items[i].phase == .queued {
+        // 整体暂停（userHold）下只派用户单独放行的项；断线下什么都不派（上面已 return）
+        for i in items.indices where items[i].phase == .queued && (!userHold || releasedIDs.contains(items[i].id)) {
             guard slots > 0 else { break }
             items[i] = QueueStateMachine.apply(.startConnecting, to: items[i])
             let id = items[i].id
@@ -384,7 +422,6 @@ final class QueueService {
         guard case .success(let root) = rootEntries else {
             // 根列表读不到（新盘挂载怪癖/空目录 LIST 报错/偶发失败）→ 降级直传根目录。
             // 无目录列表 = 无重名判定（覆盖风险让位于可用性）；上传本身失败再如实报错
-            let reason = (rootEntries.failureError as? LocalizedError)?.errorDescription ?? "未知"
             startUploadWithFallback(id, dir: "/", handle: handle)
             return
         }
@@ -490,7 +527,6 @@ final class QueueService {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         guard items[idx].phase == .connecting else { return }
         guard case .success(let dirList) = dirEntries else {
-            let reason = (dirEntries.failureError as? LocalizedError)?.errorDescription ?? "未知"
             if dirExisted {
                 // 目录在第一跳确认存在，但列不出内容（空目录 LIST 报错的服务器怪癖）→ 降级直传该目录
                 startUploadWithFallback(id, dir: dir, handle: handle)
@@ -637,7 +673,8 @@ final class QueueService {
                                       needsMapping: Bool, resume: Bool, handle: TransferHandle) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         guard items[idx].phase == .connecting else { return }
-        if let dup = completedDuplicatePath(localPath: items[idx].localPath, dir: dir, excluding: id) {
+        if let dup = completedDuplicatePath(localPath: items[idx].localPath, sizeBytes: items[idx].sizeBytes,
+                                            dir: dir, excluding: id) {
             skipUploadAsDuplicate(id, dir: dir, remotePath: dup, needsMapping: needsMapping)
             return
         }
@@ -686,12 +723,14 @@ final class QueueService {
     }
 
     /// 同一本地文件被重复拖入：已有【已完成】的同文件同目录项 → 直接收敛为跳过，
-    /// 不再传一份副本（未完成项不收敛——它可能失败，顺延改名更安全）
-    private func completedDuplicatePath(localPath: String, dir: String, excluding id: String) -> String? {
+    /// 不再传一份副本（未完成项不收敛——它可能失败，顺延改名更安全）。
+    /// 必须连同大小一起比：同一路径的文件被改过（剪辑后重新导出到原位置）就是另一份内容，
+    /// 只比路径会把它当「已传过」跳过，新版本永远送不出去
+    private func completedDuplicatePath(localPath: String, sizeBytes: Int64, dir: String, excluding id: String) -> String? {
         items.first { other in
             other.id != id && other.direction == .upload && other.phase == .completed
                 && other.localPath == localPath && other.remoteDir == dir && other.skippedReason == nil
-                && other.remotePath != nil
+                && other.remotePath != nil && other.sizeBytes == sizeBytes
         }?.remotePath
     }
 
@@ -700,7 +739,8 @@ final class QueueService {
                              dirList: [FTPFileEntry], handle: TransferHandle) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         guard items[idx].phase == .connecting else { return } // 可能已被暂停/取消
-        if let dup = completedDuplicatePath(localPath: items[idx].localPath, dir: dir, excluding: id) {
+        if let dup = completedDuplicatePath(localPath: items[idx].localPath, sizeBytes: items[idx].sizeBytes,
+                                            dir: dir, excluding: id) {
             skipUploadAsDuplicate(id, dir: dir, remotePath: dup, needsMapping: needsMapping)
             return
         }
@@ -781,6 +821,7 @@ final class QueueService {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         let before = items[idx].phase
         items[idx] = QueueStateMachine.apply(event, to: items[idx])
+        if items[idx].phase.isTerminal { releasedIDs.remove(id) } // 终态项不可能再回到排队，放行标记作废
         if items[idx].phase != before || event.isProgress {
             if connectionDropped { items[idx].connectionDropped = true }
             // 终态必须立即落盘：进度事件可节流，但 complete/fail 若也被节流窗口吞掉，
@@ -859,13 +900,6 @@ final class QueueService {
                 DispatchQueue.main.async { [weak self] in self?.onBatchCompleted?(b, ok, bad) }
             }
         }
-    }
-}
-
-private extension Result {
-    var failureError: Error? {
-        if case .failure(let e) = self { return e }
-        return nil
     }
 }
 

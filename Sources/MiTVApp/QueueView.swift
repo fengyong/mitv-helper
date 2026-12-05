@@ -100,7 +100,9 @@ final class QueueView: NSView {
         super.viewDidMoveToWindow()
         if window != nil {
             refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                self?.reload()
+                // 窗口不可见（关窗后后台传输）时不刷：看不见的界面没必要每秒重排
+                guard let self = self, self.window?.isVisible != false else { return }
+                self.reload()
             }
         } else {
             refreshTimer?.invalidate()
@@ -231,6 +233,12 @@ final class FlippedStack: NSView {
     var documentViewHeight: CGFloat { bounds.height }
 
     func setViews(_ views: [NSView]) {
+        // 每秒 reload 都会走到这里。列表没变（同一批实例、同一顺序）就只重排：
+        // 摘下再挂上会重建每张卡片的悬停跟踪区、打断按钮高亮，纯属无谓开销
+        if views == subviewsList {
+            layoutSubviews()
+            return
+        }
         subviewsList.forEach { $0.removeFromSuperview() }
         subviewsList = views
         views.forEach { addSubview($0) }
@@ -337,6 +345,8 @@ final class QueueCardView: NSView {
     private let doneBadge = NSImageView()
 
     private var actionButtons: [NSButton] = []
+    /// 上次构建操作按钮时的 phase/方向：没变就不重建（reload 每秒一次，旧实现每次都把按钮全部拆了重造）
+    private var actionsKey = ""
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -532,6 +542,10 @@ final class QueueCardView: NSView {
     }
 
     private func rebuildActions(for item: QueueItem) {
+        // 按钮闭包点击时才读 item?.id，与构建时的 phase 无关 → 状态没变就不必重建
+        let key = item.phase.rawValue + "|" + item.direction.rawValue
+        guard key != actionsKey else { return }
+        actionsKey = key
         actionButtons.forEach { $0.removeFromSuperview() }
         actionButtons = []
         func add(_ img: NSImage, _ tip: String, action: @escaping () -> Void) {

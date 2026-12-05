@@ -109,6 +109,10 @@ enum FTPErrorMapper {
             }
         case 552:
             return .ioError("服务器存储超限：\(text)")
+        case 452:
+            // 系统存储空间不足（RFC 959）= U 盘满，与连接无关。旧实现落进泛化的 4xx 分支 →
+            // connectionFailed：界面显示「连接电视失败」，队列还标 connectionDropped、每次重连后自动重试
+            return .ioError("电视存储空间不足：\(text)")
         case 450:
             switch op {
             case .dele, .rnfr, .rnto:

@@ -1,6 +1,7 @@
-// ServiceTests_B —— Agent B 服务层测试（队列状态机 / 智能分流 / 软删除决策表 / TVStore 持久化 / QueueService 集成）。
-// 注意：Makefile 的 test 目标只编译 MiTVCore + Tests 目录；纯逻辑文件经符号链接进入测试目标
-//（见 docs/DELETE_PENDING_B.md，[CONTRACT-REQUEST] 已提出把 $(APP) 纳入 test 目标）。
+// ServiceTests_B —— 服务层测试（队列状态机 / 智能分流 / 删除决策 / TVStore 持久化 / QueueService 集成 /
+// 整体暂停语义 / 暂存副本回收 / 下载重名 / 缩略图 / 心跳）。
+// 注意：本文件直接测到的 Sources/MiTVApp 文件（QueueService / StagingStore / HeartbeatService /
+// TVFileService 等）由 Makefile 的 APP_SERVICE 列表纳入 test 目标——新测到别的文件时要同步加进那个列表。
 import Foundation
 
 enum ServiceTests_B {
@@ -30,6 +31,12 @@ enum ServiceTests_B {
         testQueueItemDirOverrideRoundTrip()
         testExplicitTargetDirRouting()
         testCustomTargetDegradation()
+        testUserPauseSemantics()
+        testStagingCleanupPolicy()
+        testCrossBatchDownloadCollision()
+        testModifiedFileNotSkipped()
+        testThumbCancelReRequest()
+        testHeartbeatStopCancelsInflight()
     }
 
     // MARK: - 队列状态机
@@ -266,6 +273,10 @@ enum ServiceTests_B {
         /// true 时 download 完成回调被扣住（跨批次下载互斥测试用）
         var hangDownloads = false
         var pendingDownloadCompletions: [(Result<Int64, Error>) -> Void] = []
+        /// true 时 ping 回调被扣住（心跳 stop 后在途探活不得重新武装定时器，测试用）
+        var hangPings = false
+        private(set) var pingCalls = 0
+        private(set) var pendingPingCompletions: [(Error?) -> Void] = []
         /// 指定路径的 list 以失败收场（目录存在但列不出内容的怪癖模拟）
         var failListPath: String?
         /// 指定路径前 N 次 list 失败、之后成功（指定目录「首列失败 → MKD 重建 → 再列成功」测试用）
@@ -309,7 +320,18 @@ enum ServiceTests_B {
             }
         }
 
-        func ping(_ endpoint: FTPEndpoint, completion: @escaping (Error?) -> Void) { DispatchQueue.global().async { completion(nil) } }
+        func ping(_ endpoint: FTPEndpoint, completion: @escaping (Error?) -> Void) {
+            lock.lock()
+            pingCalls += 1
+            let hang = hangPings
+            if hang { pendingPingCompletions.append(completion) }
+            lock.unlock()
+            if !hang { DispatchQueue.global().async { completion(nil) } }
+        }
+        func releaseAllPings(_ error: Error?) {
+            lock.lock(); let cbs = pendingPingCompletions; pendingPingCompletions = []; lock.unlock()
+            for cb in cbs { cb(error) }
+        }
         func list(_ endpoint: FTPEndpoint, path: String, completion: @escaping (Result<[FTPFileEntry], Error>) -> Void) {
             lock.lock()
             let i = listCallCount; listCallCount += 1
@@ -371,6 +393,14 @@ enum ServiceTests_B {
         func releaseAllDownloads(_ result: Result<Int64, Error>) {
             lock.lock(); let cbs = pendingDownloadCompletions; pendingDownloadCompletions = []; lock.unlock()
             for cb in cbs { cb(result) }
+        }
+        /// 只释放第 i 个（按起传先后）被扣住的下载（区分同路径的新旧两次获取，测试用）
+        func releaseDownload(at i: Int, _ result: Result<Int64, Error>) {
+            lock.lock()
+            guard pendingDownloadCompletions.indices.contains(i) else { lock.unlock(); return }
+            let cb = pendingDownloadCompletions.remove(at: i)
+            lock.unlock()
+            cb(result)
         }
         func delete(_ endpoint: FTPEndpoint, remotePath: String, completion: @escaping (Error?) -> Void) {
             lock.lock()
@@ -1676,5 +1706,325 @@ extension ServiceTests_B {
             waitUntil("智能分流完成") { q.snapshot().first?.phase == .completed }
             assertEqual(engine.uploadCalls.first?.remotePath, "/Movies/" + f1.lastPathComponent, "未指定 → 智能分流行为不变")
         }
+    }
+}
+
+// MARK: - 整体暂停语义（单卡继续放行 / 断线不解除用户暂停 / 断线期间「全部继续」不起传）
+
+extension ServiceTests_B {
+
+    static func testUserPauseSemantics() {
+        print("· 整体暂停语义")
+        let caps = Capabilities(appeResume: true, deleteFile: true, rename: true, sizeCommand: true)
+        let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mitv-hold-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        func tmpFile(_ tag: UInt8) -> URL {
+            let f = base.appendingPathComponent("mitv-hold-\(tag)-\(UUID().uuidString).mp4")
+            try? Data(repeating: tag, count: 16).write(to: f)
+            return f
+        }
+        func item(_ queue: QueueService, _ path: String) -> QueueItem? {
+            queue.snapshot().first { $0.localPath == path }
+        }
+
+        do {
+            let f1 = tmpFile(0xA1), f2 = tmpFile(0xA2), f3 = tmpFile(0xA3), f4 = tmpFile(0xA4)
+            let engine = InlineEngine()
+            engine.hangUploads = true
+            let queue = QueueService(engineProvider: { engine }, endpointProvider: { FTPEndpoint(host: "mock") },
+                                     capabilitiesProvider: { caps }, persistenceDirectory: base.appendingPathComponent("q1"),
+                                     concurrency: 1, resumeOnStart: true)
+
+            // 1) 整体暂停后单卡「继续」必须真的起传（旧实现被 hold 卡成「排队中」永不开始）
+            _ = queue.addUploads([f1, f2])
+            waitUntil("首项起传") { item(queue, f1.path)?.phase == .running }
+            queue.pauseAllByUser()
+            waitUntil("全部暂停生效") { item(queue, f1.path)?.phase == .paused && item(queue, f2.path)?.phase == .paused }
+            let callsAtPause = engine.uploadCalls.count
+            queue.resume(id: item(queue, f1.path)!.id)
+            waitUntil("整体暂停下单卡继续 → 起传") { engine.uploadCalls.count == callsAtPause + 1 }
+            assertEqual(item(queue, f1.path)?.phase, .running, "被单独放行的项进入 running")
+            assertEqual(item(queue, f2.path)?.phase, .paused, "其余项保持暂停")
+
+            // 2) 整体暂停期间新拖入的文件仍等待
+            _ = queue.addUploads([f3])
+            Thread.sleep(forTimeInterval: 0.2)
+            assertEqual(item(queue, f3.path)?.phase, .queued, "整体暂停期间新入队项等待「全部继续」")
+            assertEqual(engine.uploadCalls.count, callsAtPause + 1, "新入队项未起传")
+
+            // 3) 断线不解除用户的整体暂停：重连后放行过的项恢复、用户暂停的项不动、新拖入的仍等待
+            //    （旧实现单枚举 hold 被断线覆盖又被重连清空 → 整体暂停被悄悄解除）
+            queue.autoPauseForDisconnect()
+            waitUntil("断线自动暂停在传项") { item(queue, f1.path)?.phase == .paused && item(queue, f1.path)?.autoPaused == true }
+            engine.releaseAllUploads(.failure(EngineError.aborted)) // 引擎对被取消传输的回报（状态机忽略）
+            queue.autoResumeAfterReconnect()
+            waitUntil("重连后此前放行的项自动恢复起传") { item(queue, f1.path)?.phase == .running }
+            assertEqual(item(queue, f2.path)?.phase, .paused, "用户暂停的项不因重连而恢复")
+            assertEqual(item(queue, f3.path)?.phase, .queued, "整体暂停期间入队的项仍等待")
+            _ = queue.addUploads([f4])
+            Thread.sleep(forTimeInterval: 0.2)
+            assertEqual(item(queue, f4.path)?.phase, .queued, "重连不解除整体暂停：新拖入的文件仍等待")
+            // 放行过的项传完、槽位空出来之后，整体暂停对其余项必须依然生效
+            //（槽位被占着时「仍在排队」说明不了问题，必须等槽位空出来再看）
+            engine.releaseAllUploads(.success(16))
+            waitUntil("放行的项完成") { item(queue, f1.path)?.phase == .completed }
+            Thread.sleep(forTimeInterval: 0.3)
+            assertEqual(item(queue, f3.path)?.phase, .queued, "槽位空出后整体暂停仍生效：此前入队的项不自行起传")
+            assertEqual(item(queue, f4.path)?.phase, .queued, "槽位空出后整体暂停仍生效：新拖入的项不自行起传")
+            let callsBeforeResumeAll = engine.uploadCalls.count
+
+            // 4) 「全部继续」解除整体暂停：其余项照常排队起传
+            engine.hangUploads = false
+            queue.resumeAllByUser()
+            waitUntil("全部继续后四项都完成") { queue.snapshot().filter { $0.phase == .completed }.count == 4 }
+            assertEqual(engine.uploadCalls.count, callsBeforeResumeAll + 3,
+                        "f2/f3/f4 各起传一次（f1 的续传调用在断点前已发出）")
+        }
+
+        // 5) 断线期间点「全部继续」：项回到排队等重连，不得对着离线的电视起传
+        //    （旧实现把断线 hold 一并清掉 → 逐项等满超时判失败）
+        do {
+            let g1 = tmpFile(0xB1), g2 = tmpFile(0xB2)
+            let engine = InlineEngine()
+            engine.hangUploads = true
+            let queue = QueueService(engineProvider: { engine }, endpointProvider: { FTPEndpoint(host: "mock") },
+                                     capabilitiesProvider: { caps }, persistenceDirectory: base.appendingPathComponent("q2"),
+                                     concurrency: 1, resumeOnStart: true)
+            _ = queue.addUploads([g1, g2])
+            waitUntil("首项起传") { item(queue, g1.path)?.phase == .running }
+            queue.pauseAllByUser()
+            waitUntil("全部暂停生效") { item(queue, g1.path)?.phase == .paused && item(queue, g2.path)?.phase == .paused }
+            queue.autoPauseForDisconnect()
+            engine.releaseAllUploads(.failure(EngineError.aborted))
+            let callsBefore = engine.uploadCalls.count
+            queue.resumeAllByUser()
+            Thread.sleep(forTimeInterval: 0.3)
+            assertEqual(item(queue, g1.path)?.phase, .queued, "首项回到排队（等重连）")
+            assertEqual(item(queue, g2.path)?.phase, .queued, "次项回到排队（等重连）")
+            assertEqual(engine.uploadCalls.count, callsBefore, "断线期间不对离线的电视起传")
+            queue.autoResumeAfterReconnect()
+            waitUntil("重连后照常起传") { engine.uploadCalls.count == callsBefore + 1 }
+            assertEqual(item(queue, g1.path)?.phase, .running, "重连后首项起传")
+            engine.hangUploads = false
+            engine.releaseAllUploads(.success(16))
+        }
+    }
+}
+
+// MARK: - 暂存副本回收（条目离开队列 / 启动清扫 / 只碰暂存区）
+
+extension ServiceTests_B {
+
+    static func testStagingCleanupPolicy() {
+        print("· 暂存副本回收")
+        let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mitv-staging-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fm = FileManager.default
+        let stagingDir = base.appendingPathComponent("Staging", isDirectory: true)
+        try? fm.createDirectory(at: stagingDir.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        func write(_ url: URL) -> URL { try? Data(repeating: 1, count: 8).write(to: url); return url }
+        let orphan = write(stagingDir.appendingPathComponent("orphan.mov"))
+        let pending = write(stagingDir.appendingPathComponent("pending.mov"))
+        let done = write(stagingDir.appendingPathComponent("done.mov"))
+        let nested = write(stagingDir.appendingPathComponent("sub/inner.mov"))
+        let outside = write(base.appendingPathComponent("outside.mov"))
+        let staging = StagingStore(root: stagingDir)
+
+        // 1) 只认暂存区根下的直接文件
+        assertTrue(staging.isStaged(orphan.path), "暂存区根下的文件")
+        assertFalse(staging.isStaged(outside.path), "暂存区之外的路径不回收")
+        assertFalse(staging.isStaged(nested.path), "暂存区子目录里的文件不算（不递归）")
+        assertFalse(staging.isStaged(stagingDir.appendingPathComponent("../outside.mov").path), "经 .. 逃出暂存区的路径不回收")
+        assertFalse(staging.isStaged(stagingDir.path), "暂存区根目录本身不算")
+
+        // 2) 启动清扫：孤儿回收；未终结项引用的保留；不递归
+        //    （keeping = 未终结项的本地路径；只被「已完成」项引用的副本不在其中 → 一并回收）
+        let purgeable = StagingStore.purgeablePaths(in: stagingDir, keeping: [pending.path])
+        assertEqual(Set(purgeable), Set([orphan.path, done.path]), "未被未终结项引用的副本全部可回收")
+        assertFalse(purgeable.contains(nested.path), "子目录不参与清扫")
+
+        // 3) discard：只删暂存区内的
+        staging.discard([orphan.path, outside.path, nested.path])
+        waitUntil("暂存副本被回收") { !fm.fileExists(atPath: orphan.path) }
+        assertTrue(fm.fileExists(atPath: outside.path), "暂存区之外的文件不碰")
+        assertTrue(fm.fileExists(atPath: nested.path), "子目录里的文件不碰")
+
+        // 4) 队列条目离开队列：本地文件已无任何剩余项引用时才回调（同一文件被两项引用 → 最后一项离开才回调）
+        let caps = Capabilities(appeResume: true, deleteFile: true, rename: true, sizeCommand: true)
+        let shared = write(base.appendingPathComponent("shared.mp4"))
+        let single = write(base.appendingPathComponent("single.mp4"))
+        let engine = InlineEngine()
+        engine.hangUploads = true
+        let queue = QueueService(engineProvider: { engine }, endpointProvider: { FTPEndpoint(host: "mock") },
+                                 capabilitiesProvider: { caps }, persistenceDirectory: base.appendingPathComponent("q"),
+                                 concurrency: 2, resumeOnStart: true)
+        let lock = NSLock()
+        var reported: [[String]] = []
+        queue.onItemsRemoved = { items in lock.lock(); reported.append(items.map { $0.localPath }); lock.unlock() }
+        func reportedCount() -> Int { lock.lock(); defer { lock.unlock() }; return reported.count }
+
+        let pair = queue.addUploads([shared, shared])
+        waitUntil("两项都起传") { queue.snapshot().filter { $0.phase == .running }.count == 2 }
+        queue.remove(id: pair[0].id)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2)) // 让主队列回调有机会送达
+        assertEqual(reportedCount(), 0, "同一文件仍被剩余项引用 → 不回调（副本不得回收）")
+        queue.remove(id: pair[1].id)
+        waitMain("最后一项离开 → 回调") { reportedCount() == 1 }
+        assertEqual(reported.first ?? [], [shared.path], "回调带上的正是已无引用的那个本地文件")
+
+        engine.hangUploads = false
+        let solo = queue.addUploads([single])
+        waitUntil("单项完成") { queue.snapshot().first { $0.id == solo[0].id }?.phase == .completed }
+        queue.clearFinished()
+        waitMain("清空已完成 → 回调") { reportedCount() == 2 }
+        assertEqual(reported.last ?? [], [single.path], "清空已完成带出其本地文件")
+    }
+}
+
+// MARK: - 跨批次下载重名：顺延出来的名字不得撞上同批兄弟项
+
+extension ServiceTests_B {
+
+    static func testCrossBatchDownloadCollision() {
+        print("· 跨批次下载重名占位")
+        let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mitv-dlcollide-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let dlDir = base.appendingPathComponent("dl")
+        try? FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+        let caps = Capabilities(appeResume: true, deleteFile: true, rename: true, sizeCommand: true)
+        let engine = InlineEngine()
+        engine.hangDownloads = true
+        let queue = QueueService(engineProvider: { engine }, endpointProvider: { FTPEndpoint(host: "mock") },
+                                 capabilitiesProvider: { caps }, persistenceDirectory: base.appendingPathComponent("q"),
+                                 concurrency: 2, resumeOnStart: true)
+        func entry(_ path: String, _ name: String) -> FTPFileEntry {
+            FTPFileEntry(path: path, name: name, isDirectory: false, size: 1)
+        }
+        let first = queue.addDownloads([entry("/a/IMG.jpg", "IMG.jpg"), entry("/a/IMG (2).jpg", "IMG (2).jpg")],
+                                       toDirectory: dlDir)
+        waitUntil("第一批两项都在传") { queue.snapshot().filter { $0.phase == .running }.count == 2 }
+        // 第二批来自电视上另一个目录：IMG.jpg 需要顺延，同批还自带一个 IMG (3).jpg
+        let second = queue.addDownloads([entry("/b/IMG.jpg", "IMG.jpg"), entry("/b/IMG (3).jpg", "IMG (3).jpg")],
+                                        toDirectory: dlDir)
+        assertEqual(first.count + second.count, 4, "四项都入队")
+        let targets = (first + second).map { $0.localPath.lowercased() }
+        assertEqual(Set(targets).count, 4,
+                    "四个本地目标互不相同（旧实现只查不占位：IMG.jpg 顺延成 IMG (3).jpg，与同批的 IMG (3).jpg 写花同一个文件）")
+        engine.releaseAllDownloads(.success(1))
+    }
+}
+
+// MARK: - 同一路径的文件已被改写：不得按「已传过」跳过
+
+extension ServiceTests_B {
+
+    static func testModifiedFileNotSkipped() {
+        print("· 同路径文件已变更不按重复跳过")
+        let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mitv-modified-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let f = base.appendingPathComponent("trip.mp4")
+        try? Data(repeating: 0xAA, count: 16).write(to: f)
+        let caps = Capabilities(appeResume: true, deleteFile: true, rename: true, sizeCommand: true)
+        let engine = InlineEngine()
+        let queue = QueueService(engineProvider: { engine }, endpointProvider: { FTPEndpoint(host: "mock") },
+                                 capabilitiesProvider: { caps }, persistenceDirectory: base.appendingPathComponent("q"),
+                                 concurrency: 1, resumeOnStart: true)
+        _ = queue.addUploads([f])
+        waitUntil("首传完成") { queue.snapshot().first?.phase == .completed }
+        assertEqual(engine.uploadCalls.count, 1, "首传一次")
+
+        // 同一路径的文件被改过（剪辑后重新导出到原位置，大小变了）→ 是另一份内容，必须再传
+        try? Data(repeating: 0xBB, count: 32).write(to: f)
+        _ = queue.addUploads([f])
+        waitUntil("改过的文件再次入队后终结") { queue.snapshot().count == 2 && queue.snapshot().allSatisfy { $0.phase.isTerminal } }
+        assertEqual(engine.uploadCalls.count, 2,
+                    "内容已变 → 照常上传（旧实现只比路径，把它当「已传过」跳过，新版本永远送不出去）")
+        assertEqual(queue.snapshot().last?.skippedReason, nil, "内容已变 → 不标跳过")
+
+        // 文件没再变 → 仍收敛为跳过，不传副本
+        _ = queue.addUploads([f])
+        waitUntil("第三次入队终结") { queue.snapshot().count == 3 && queue.snapshot().allSatisfy { $0.phase.isTerminal } }
+        assertEqual(engine.uploadCalls.count, 2, "同文件未改 → 仍只传一次")
+        assertTrue(queue.snapshot().last?.skippedReason != nil, "同文件未改 → 收敛为跳过")
+    }
+}
+
+// MARK: - 缩略图：取消后立刻再请求，不得挂到已被取消的那次获取上
+
+extension ServiceTests_B {
+
+    static func testThumbCancelReRequest() {
+        print("· 缩略图取消后重新请求")
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mitv-thumbrr-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = InlineEngine()
+        engine.hangDownloads = true
+        let files = TVFileService(engineProvider: { engine }, endpointProvider: { FTPEndpoint(host: "mock") },
+                                  capabilitiesProvider: { Capabilities() },
+                                  thumbDirectory: dir.appendingPathComponent("thumbs"))
+        let a = FTPFileEntry(path: "/Pictures/a.jpg", name: "a.jpg", isDirectory: false, size: 100)
+        let lock = NSLock()
+        var firstCalls = 0
+        var secondCalls = 0
+        func secondCallCount() -> Int { lock.lock(); defer { lock.unlock() }; return secondCalls }
+
+        files.fetchThumbnail(a) { _ in lock.lock(); firstCalls += 1; lock.unlock() }
+        waitUntil("首个缩略图下载启动") { engine.pendingDownloadCompletions.count == 1 }
+
+        // 滚出视野取消，紧接着（旧获取还没收尾）又滚回来请求同一路径
+        files.cancelThumbnail(forPath: a.path)
+        files.fetchThumbnail(a) { _ in lock.lock(); secondCalls += 1; lock.unlock() }
+        waitUntil("重新请求登记了一次全新获取") { engine.pendingDownloadCompletions.count == 2 }
+
+        // 旧获取此时才收尾（被取消 → 失败）：不得把新请求一并判死
+        engine.releaseDownload(at: 0, .failure(EngineError.aborted))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        assertEqual(secondCallCount(), 0,
+                    "旧获取的收尾不得回调新请求（旧实现：新请求挂到已取消的获取上，直接拿到 nil 只剩占位图标）")
+        lock.lock(); let first = firstCalls; lock.unlock()
+        assertEqual(first, 1, "被取消那次获取的等待者恰好回调一次")
+
+        // 新获取由自己的结果收尾
+        engine.releaseDownload(at: 0, .success(1))
+        waitMain("新请求由自己的获取收尾") { secondCallCount() == 1 }
+    }
+}
+
+// MARK: - 心跳 stop 后在途探活不得复活定时器
+
+extension ServiceTests_B {
+
+    static func testHeartbeatStopCancelsInflight() {
+        print("· 心跳 stop 作废在途探活")
+        final class StatusLog {
+            private let lock = NSLock()
+            private var _latest: HeartbeatService.Status = .off
+            var latest: HeartbeatService.Status { lock.lock(); defer { lock.unlock() }; return _latest }
+            func record(_ s: HeartbeatService.Status) { lock.lock(); _latest = s; lock.unlock() }
+        }
+        let engine = InlineEngine()
+        engine.hangPings = true
+        let log = StatusLog()
+        let heartbeat = HeartbeatService(engineProvider: { engine },
+                                         endpointProvider: { FTPEndpoint(host: "mock") },
+                                         heartbeatInterval: 0.05,
+                                         backoffSteps: [0.05, 0.1])
+        heartbeat.onStatus = { log.record($0) }
+        heartbeat.start()
+        waitMain("首个探活发出") { engine.pingCalls == 1 }
+        heartbeat.stop()
+        waitMain("stop 后状态归 off") { log.latest == .off }
+
+        // stop 之前就在途的探活此刻才回报成功：旧实现据此 schedulePing，心跳复活后每 50ms 一次 ping
+        engine.releaseAllPings(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        assertEqual(engine.pingCalls, 1, "stop 之后不再发出任何探活（在途回报不重新武装定时器）")
+        assertEqual(log.latest, .off, "在途回报不改状态")
+
+        // 重新 start 恢复正常
+        heartbeat.start()
+        waitMain("重新 start 后恢复探活") { engine.pingCalls == 2 }
+        heartbeat.stop()
+        engine.releaseAllPings(nil)
     }
 }

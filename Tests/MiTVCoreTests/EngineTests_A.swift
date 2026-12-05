@@ -231,6 +231,11 @@ enum EngineTests_A {
         let e4h = FTPErrorMapper.map(code: 421, text: "bye", op: .dele, cmd: "DELE")
         assertTrue(matches(e4h) { if case .connectionFailed = $0 { return true }; return false },
                    "421 DELE 仍 connectionFailed（断线谱不受 450 分支影响）")
+        let e4i = FTPErrorMapper.map(code: 452, text: "Insufficient storage space in system.", op: .stor, cmd: "STOR")
+        assertTrue(matches(e4i) { if case .ioError = $0 { return true }; return false },
+                   "452 存储空间不足（U 盘满）→ ioError：不是连接失败，不得在重连后被自动重试")
+        let e4j = FTPErrorMapper.map(code: 452, text: "Insufficient storage space in system.", op: .retr, cmd: "RETR")
+        assertTrue(matches(e4j) { if case .ioError = $0 { return true }; return false }, "452 任何操作都 → ioError")
         let e5 = FTPErrorMapper.map(code: 530, text: "Login incorrect.", op: .auth, cmd: "USER")
         assertTrue(matches(e5) { if case .authFailed = $0 { return true }; return false },
                    "530 → authFailed")

@@ -142,14 +142,20 @@ final class TVFileService {
     // MARK: 浏览缩略图（远端图片）
 
     private let thumbCache = NSCache<NSString, NSImage>()
-    /// 排队或传输中的路径 → 等待结果的回调（同路径多次请求共享一次下载）
-    private var thumbPending: [String: [(NSImage?) -> Void]] = [:]
-    private var thumbWaiting: [FTPFileEntry] = []
+    /// 一次缩略图获取的等待者（引用类型，fetchLock 保护）。同路径的并发请求共享同一次获取；
+    /// 被 cancel 后同一路径再请求会登记一次**全新**获取（新实例）——旧获取收尾时只回调/清理
+    /// 自己的实例，不会把新请求一并判死（旧实现按路径共用一份等待者：滚走时取消、滚回来时
+    /// 再请求会挂到已被取消的那次上，拿到 nil 只显示占位图标，直到下次整表刷新）
+    private final class ThumbWaiters {
+        var callbacks: [(NSImage?) -> Void] = []
+        /// 这次获取已被取消：收尾时不进负缓存
+        var canceled = false
+    }
+    private var thumbPending: [String: ThumbWaiters] = [:]
+    private var thumbWaiting: [(entry: FTPFileEntry, waiters: ThumbWaiters)] = []
     private var thumbActive = 0
     private var thumbHandles: [String: TransferHandle] = [:]
     private var failedThumbs = Set<String>()
-    /// 被主动取消的路径：收尾时不进负缓存（滚回来还要重新取）
-    private var canceledThumbs = Set<String>()
     private let fetchLock = NSLock()
     /// 嵌入式 FTP 服务器连接数有限：缩略图下载最多 2 路并发，其余排队
     private let thumbMaxActive = 2
@@ -207,55 +213,67 @@ final class TVFileService {
             return
         }
         if thumbPending[entry.path] != nil {
-            thumbPending[entry.path]?.append(completion)
+            thumbPending[entry.path]?.callbacks.append(completion)
             fetchLock.unlock()
             return
         }
-        thumbPending[entry.path] = [completion]
-        thumbWaiting.append(entry)
+        let waiters = ThumbWaiters()
+        waiters.callbacks = [completion]
+        thumbPending[entry.path] = waiters
+        thumbWaiting.append((entry, waiters))
         fetchLock.unlock()
         pumpThumbs()
     }
 
-    /// 单元格复用/滚出视野：取消该路径的缩略图获取（排队中的直接丢弃，传输中的断连接）
+    /// 连接恢复后调用：断线期间失败的缩略图允许重试。负缓存是会话级的，
+    /// 不清的话重连后网格会一直显示占位图标，直到重启 App
+    func resetThumbnailFailures() {
+        fetchLock.lock()
+        failedThumbs.removeAll()
+        fetchLock.unlock()
+    }
+
+    /// 单元格复用/滚出视野：取消该路径的缩略图获取（排队中的直接丢弃，传输中的断连接）。
+    /// 已登记的等待者当场以 nil 结清并摘牌——之后同一路径再请求会登记一次全新获取
     func cancelThumbnail(forPath path: String) {
         guard !path.isEmpty else { return }
         fetchLock.lock()
-        if let i = thumbWaiting.firstIndex(where: { $0.path == path }) {
+        let waiters = thumbPending.removeValue(forKey: path)
+        if let i = thumbWaiting.firstIndex(where: { $0.entry.path == path }) {
             thumbWaiting.remove(at: i)
-            let cbs = thumbPending.removeValue(forKey: path) ?? []
-            fetchLock.unlock()
-            DispatchQueue.main.async { for cb in cbs { cb(nil) } }
-            return
-        }
-        if thumbPending[path] != nil {
-            canceledThumbs.insert(path)
+        } else if waiters != nil {
+            // 传输中（或已出队、尚未起连接）：标记取消，旧获取收尾时据此不进负缓存
+            waiters?.canceled = true
         }
         let handle = thumbHandles[path]
         fetchLock.unlock()
         handle?.cancel()
+        if let w = waiters {
+            // 当场结清并清空：旧获取收尾时不会再对这些回调重复调用
+            let cbs = w.callbacks
+            w.callbacks = []
+            DispatchQueue.main.async { for cb in cbs { cb(nil) } }
+        }
     }
 
     private func pumpThumbs() {
         fetchLock.lock()
         while thumbActive < thumbMaxActive, !thumbWaiting.isEmpty {
-            let entry = thumbWaiting.removeFirst()
+            let next = thumbWaiting.removeFirst()
             thumbActive += 1
             fetchLock.unlock()
-            startThumbFetch(entry)
+            startThumbFetch(next.entry, waiters: next.waiters)
             fetchLock.lock()
         }
         fetchLock.unlock()
     }
 
-    private func startThumbFetch(_ entry: FTPFileEntry) {
+    private func startThumbFetch(_ entry: FTPFileEntry, waiters: ThumbWaiters) {
         fetchLock.lock()
-        if canceledThumbs.remove(entry.path) != nil {
-            // 排队→起传的间隙里被取消：直接收尾，不起连接
-            let cbs = thumbPending.removeValue(forKey: entry.path) ?? []
+        if waiters.canceled {
+            // 出队→起传的间隙里被取消（等待者已在取消时结清）：只归还槽位，不起连接
             thumbActive -= 1
             fetchLock.unlock()
-            DispatchQueue.main.async { for cb in cbs { cb(nil) } }
             DispatchQueue.global().async { [weak self] in self?.pumpThumbs() }
             return
         }
@@ -263,10 +281,12 @@ final class TVFileService {
 
         let key = entry.path as NSString
         // 缓存文件名用路径哈希：中文长路径的 percent-encoding 可超 NAME_MAX=255 导致永不落盘（review D7）
-        // orig- 前缀：原图/前缀临时文件——与缩略图持久文件（md5.jpg）区分，防 finish 收尾误删缩略图
+        // orig- 前缀：原图/前缀临时文件——与缩略图持久文件（md5.jpg）区分，防 finish 收尾误删缩略图。
+        // 再拼一段每次获取唯一的后缀：取消后同路径的新获取与旧获取各写各的临时文件，
+        // 旧获取收尾删临时文件时不会删掉新获取刚落盘的那一份
         let ext = (entry.name as NSString).pathExtension
         let hashed = FileDigest.md5Hex(Data(entry.path.utf8)) + (ext.isEmpty ? "" : "." + ext)
-        let localURL = thumbDir.appendingPathComponent("orig-" + hashed)
+        let localURL = thumbDir.appendingPathComponent("orig-" + hashed + "." + UUID().uuidString)
         let sizeKey = entry.size ?? -1
         // 生成成功：缩略图 JPEG 落盘 + 记录入 SQLite（在后台队列执行，见 finish 调用点）
         let persist: (NSImage) -> Void = { [weak self] img in
@@ -280,13 +300,18 @@ final class TVFileService {
                 self.thumbStore.store(path: entry.path, size: sizeKey, digest: digest, file: thumbFile)
             }
         }
+        let handle = TransferHandle() // 图片下载的取消句柄；视频走 downloadPrefix（不可取消），不登记
         let finish: (NSImage?) -> Void = { [weak self] img in
             guard let self = self else { return }
             self.fetchLock.lock()
-            let cbs = self.thumbPending.removeValue(forKey: entry.path) ?? []
-            self.thumbHandles.removeValue(forKey: entry.path)
-            let canceled = self.canceledThumbs.remove(entry.path) != nil
-            if img == nil && !canceled { self.failedThumbs.insert(entry.path) }
+            // 只摘自己这次获取的登记：取消后同路径的新获取已换成新实例，不能误摘
+            if self.thumbPending[entry.path] === waiters {
+                self.thumbPending.removeValue(forKey: entry.path)
+            }
+            if self.thumbHandles[entry.path] === handle {
+                self.thumbHandles.removeValue(forKey: entry.path)
+            }
+            if img == nil && !waiters.canceled { self.failedThumbs.insert(entry.path) }
             self.thumbActive -= 1
             self.fetchLock.unlock()
             if let img = img {
@@ -294,7 +319,7 @@ final class TVFileService {
                 persist(img)
             }
             try? FileManager.default.removeItem(at: localURL)
-            DispatchQueue.main.async { for cb in cbs { cb(img) } }
+            DispatchQueue.main.async { for cb in waiters.callbacks { cb(img) } }
             self.pumpThumbs()
         }
         guard let endpoint = endpointProvider() else {
@@ -317,8 +342,14 @@ final class TVFileService {
             }
             return
         }
-        let handle = TransferHandle()
         fetchLock.lock()
+        // 「起传前查过未取消 → 走到这里」之间可能已被取消：登记句柄前再查一次，避免白跑一次下载
+        if waiters.canceled {
+            thumbActive -= 1
+            fetchLock.unlock()
+            DispatchQueue.global().async { [weak self] in self?.pumpThumbs() }
+            return
+        }
         thumbHandles[entry.path] = handle
         fetchLock.unlock()
         engineProvider().download(endpoint, remotePath: entry.path, to: localURL,

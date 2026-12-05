@@ -23,6 +23,9 @@ final class HeartbeatService {
     private var consecutiveFailures = 0
     private var backoffIndex = 0
     private var isLost = false
+    /// 探活代数：stop()/重新 start() 时自增，此前已在途的探活回来后不得再改状态或重新武装定时器
+    /// （旧实现 stop 后在途的 ping 一回报就 schedulePing，心跳根本停不下来）
+    private var generation = 0
     private(set) var status: Status = .off
 
     init(engineProvider: @escaping () -> TransferEngine,
@@ -41,6 +44,7 @@ final class HeartbeatService {
             self.consecutiveFailures = 0
             self.isLost = false
             self.backoffIndex = 0
+            self.generation += 1 // 作废 start 前已在途的探活
             self.setStatus(.connected) // 连接由 connect 流程先行确认；心跳从此保持
             self.schedulePing(self.heartbeatInterval)
         }
@@ -51,6 +55,7 @@ final class HeartbeatService {
             guard let self = self else { return }
             self.timer?.cancel()
             self.timer = nil
+            self.generation += 1 // 在途探活回来后不得重新武装定时器
             self.isLost = false
             self.consecutiveFailures = 0
             self.setStatus(.off)
@@ -80,10 +85,14 @@ final class HeartbeatService {
             schedulePing(heartbeatInterval)
             return
         }
+        let gen = generation
         engineProvider().ping(endpoint) { [weak self] error in
             guard let self = self else { return }
             // 引擎契约：回调在主队列 → 跳回心跳队列改状态
-            self.q.async { self.handleResult(ok: error == nil) }
+            self.q.async {
+                guard gen == self.generation else { return } // stop()/重启前的旧探活：丢弃
+                self.handleResult(ok: error == nil)
+            }
         }
     }
 

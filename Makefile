@@ -1,6 +1,6 @@
 # MiTV Helper 构建系统（无 Xcode；系统 Swift 5.1 + CLT 10.15 SDK，官方匹配对）
 # 用法：make / make app / make cli / make test / make appbundle / make clean
-# 注意：不要删除 build/ 之外的任何东西；临时文件记录在 docs/DELETE_PENDING.md
+# 本机的临时产物不要散落在仓库里（build/、dist/ 已被 .gitignore 忽略）
 
 SDK        := /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
 SWIFT      := /usr/bin/swiftc
@@ -14,11 +14,12 @@ ENGINE := $(wildcard Sources/MiTVEngine/*.swift)
 APP    := $(wildcard Sources/MiTVApp/*.swift)
 CLI    := $(wildcard Sources/mitvctl/*.swift)
 TESTS  := $(wildcard Tests/MiTVCoreTests/*.swift)
-# ServiceTests_B 直测的服务层纯逻辑文件（正式纳入替代临时符号链接方案）
+# ServiceTests_B 直测的服务层纯逻辑文件（不依赖窗口 / AppKit 界面的部分）
 APP_SERVICE := Sources/MiTVApp/QueueModel.swift Sources/MiTVApp/QueueService.swift \
                Sources/MiTVApp/SmartRouting.swift Sources/MiTVApp/SoftDeletePolicy.swift \
                Sources/MiTVApp/BrowseFilter.swift Sources/MiTVApp/ThumbCacheStore.swift \
-               Sources/MiTVApp/TVStore.swift Sources/MiTVApp/TVFileService.swift
+               Sources/MiTVApp/TVStore.swift Sources/MiTVApp/TVFileService.swift \
+               Sources/MiTVApp/StagingStore.swift Sources/MiTVApp/HeartbeatService.swift
 
 .PHONY: all app cli test appbundle clean typecheck
 

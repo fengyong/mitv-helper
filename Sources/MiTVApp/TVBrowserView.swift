@@ -16,6 +16,8 @@ final class TVBrowserView: NSView {
     private var loadedOnce = false
     /// 列表请求序号：晚到的旧回调不得冲掉当前视图（慢网络下换目录会被冲空，review D5）
     private var loadEpoch = 0
+    /// 上一次列目录是否失败：连接恢复后据此自动重读（否则页面一直停在错误空态，直到用户手动刷新）
+    private var lastLoadFailed = false
 
     // 视图
     private let backButton: NSButton
@@ -180,6 +182,12 @@ final class TVBrowserView: NSView {
         reload()
     }
 
+    /// 连接恢复后由协调器调用：上次没读到的目录自动重读
+    func reloadAfterReconnect() {
+        guard loadedOnce, lastLoadFailed else { return }
+        reload()
+    }
+
     func reload(path newPath: String? = nil) {
         loadedOnce = true
         if let p = newPath { path = p; coordinator.store.setLastRemotePath(p) }
@@ -192,12 +200,16 @@ final class TVBrowserView: NSView {
             self.spinner.stopAnimation(nil)
             switch result {
             case .success(let entries):
+                lastLoadFailed = false
                 // 隐藏文件/系统目录对普通用户无意义，不展示（含旧版软删除残留 .MITV-Trash*）
                 let visible = BrowseFilter.filter(entries)
                 self.entries = visible
                 self.selected = self.selected.intersection(Set(visible.map { $0.path }))
                 self.validateSelection()
+                // 上次失败往空态标签里写过错误文案：读成功后必须还原，否则空文件夹会显示「暂时读不到电视文件」
+                self.emptyLabel.stringValue = "这个文件夹是空的"
             case .failure(let error):
+                lastLoadFailed = true
                 self.entries = []
                 // 连接类失败把原因和出路写进空态（toast 会被后续提示顶掉，空态才是可靠的主提示）
                 self.emptyLabel.stringValue = "暂时读不到电视文件\n\n\(error.localizedDescription)\n请确认电视上的「远程管理」还开着，点左上角状态可重连"
@@ -516,7 +528,9 @@ extension TVBrowserView: NSCollectionViewDataSource, NSCollectionViewDelegateFlo
         return cell
     }
 
-    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPath: IndexPath) {
+    // 标签与类型都必须是 indexPaths: Set<IndexPath>：旧实现写成 indexPath: IndexPath，
+    // 与协议可选方法「nearly matches」，AppKit 从不调用——点击后立即取消系统选中的逻辑一直是空转
+    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
         DispatchQueue.main.async { collectionView.deselectAll(nil) }
     }
 }

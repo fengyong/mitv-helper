@@ -466,7 +466,11 @@ final class PhotoPickerController: NSObject, NSCollectionViewDataSource, NSColle
         func finish() {
             try? FileManager.default.removeItem(at: tmpDir)
             exporting = false
-            if exportCanceled { return } // 用户已关闭选择器：不入队、不提示
+            if exportCanceled {
+                // 中途取消：已导出的副本没有任何队列项引用，当场回收（否则就是永久占盘的孤儿）
+                stagedRoot.discard(urls.map { $0.path })
+                return // 用户已关闭选择器：不入队、不提示
+            }
             let done = urls
             selected.removeAll()
             updateBar()
