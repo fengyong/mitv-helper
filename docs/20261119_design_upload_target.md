@@ -1,14 +1,14 @@
 # 产品设计：上传可指定存放位置（v2）
 
 - 日期：2026-11-19（v2 修订同日）
-- 状态：**评审修订 v2 · 决策已闭合**（D1–D7 见 §12；进入实现排期前需复审确认）
-- 关联：`docs/ARCHITECTURE.md` §2 智能分流；`Sources/MiTVApp/SmartRouting.swift`（2026-11-19 定案的硬编码分流，本设计将其扩展为"可指定"）
+- 状态：**已实现并合入 main**（决策 D1–D7 见 §12）。源码注释里的「设计稿 v2 §x.y」指向本文对应小节，**章节号不要变动**。
+- 关联：`docs/ARCHITECTURE.md` §6（上传目标两层解析）；`Sources/MiTVApp/SmartRouting.swift`
 
 ---
 
 ## 1. 背景与问题
 
-当前所有上传遵循硬编码的智能分流：视频 → 电视 `/Movies`，照片 → 电视 `/Pictures`，其他文件 → 根目录（`SmartRouting.destinationDir(kind:)`）。用户无法干预落点。
+在本功能之前，所有上传遵循硬编码的智能分流：视频 → 电视 `/Movies`，照片 → 电视 `/Pictures`，其他文件 → 根目录（`SmartRouting.destinationDir(kind:)`）。用户无法干预落点。
 
 典型痛点：想把一整部剧（几十个视频文件）传到电视上自己整理的目录（如 `/电视剧/庆余年2`），目前只能全部堆进 `Movies`，再在电视端手动整理——文件一多基本不可操作。
 
@@ -97,7 +97,7 @@ Sheet 呈现（风格同设置页/照片选择器），零术语：
 
 交互规则：
 - 两个模式为单选；选中"指定位置"才展开目录浏览区。
-- **导航式选择**：单击文件夹进入（与电视浏览页一致）；"使用此位置"作用于**当前所在目录**（面包屑末级），按钮旁实时显示当前所在目录名。选根目录 = 面包屑退回"电视根目录"。
+- **导航式选择**：单击文件夹进入（与电视浏览页一致）；"使用此位置"作用于**当前所在目录**（面包屑末级），按钮旁实时显示当前所在目录名。选根目录 = 面包屑退回"电视根目录"。确认按钮随模式走：指定位置 →「使用此位置」；智能分类 →「使用智能分类」。
 - 只显示文件夹，不显示文件（数据源复用现有 `TVFileService.list`，目录优先排序；沿用 `BrowseFilter` 过滤系统目录）。
 - **最近使用**：横向 chips，最多 5 个，点击直接把"当前所在目录"切过去。记录时机 = 每次确认"使用此位置"（指定目录）时；去重、最新在前。与电视绑定（存于该电视的持久化状态中，换电视自然重置）。
 - **新建文件夹**：仅当 `caps.mkdir=true` 时显示（连接时已探测，与删除策略的能力分支同源，D1）。点击弹出输入框（默认名"新建文件夹"可改）→ 在当前所在目录下创建 → 成功则刷新并进入新目录；竞态失败（探测后能力变化）→ toast："这台电视不支持在电视上新建文件夹"。`mkdir=false`（真机 SwiFTP MKD 550 实测）时按钮整体隐藏：在唯一受支持的真机上它必然失败，摆出来等于训练用户碰壁。
@@ -105,12 +105,14 @@ Sheet 呈现（风格同设置页/照片选择器），零术语：
 
 ### 5.3 浏览页「上传到这里」
 
-电视文件浏览页底部操作条（`GlassActionBar`）新增按钮：
+电视文件浏览页**右下角的常驻按钮**（不放进底部居中的多选操作条——两者会重叠；常驻意味着没有选中项时也能用）：
 
 ```
-│ 电视根目录 › 电视剧 › 庆余年2              │
-│  [第01集.mp4] [第02集.mp4] …               │
-│         [ ⬆ 上传到这里 ]                   │
+│ 电视根目录 › 电视剧 › 庆余年2              ↻
+│ ┌────┐  ┌────┐  ┌────┐  ┌────┐
+│ │第01集│  │第02集│  │ 📁  │  │第03集│
+│ └────┘  └────┘  └────┘  └────┘
+│                              [ 上传到这里 ]
 ```
 
 - 点击 → 打开本地文件/文件夹多选选择器（复用 `PickService.chooseMedia`，含文件夹递归展开、非媒体过滤）→ 该批文件以**当前浏览目录**为批级目标入队。
@@ -173,6 +175,7 @@ V1.1 再评估时的入口形态（仅记录，不排期）：queued 卡片「�
 
 - 重名顺延、同名相同文件跳过、同名不同文件加指纹后缀、GBK 兼容命名：**全部复用现有逻辑，零改动**。
 - 并发互斥按目标目录计算（现有 `inflightUploadNames(dir:)`），跨目录同名不算冲突，天然正确。
+- 降级告知**每批至多一次**（会话级去重）：整批降级时不刷屏；代价是同批重试再次降级不会重复提示。
 
 ### 6.4 未连接时的行为
 
@@ -201,13 +204,12 @@ var recentUploadDirs: [String]?
 | 弹窗标题 | `选择存放位置` |
 | 模式一 | `智能分类` —— 视频放进 Movies 文件夹，照片放进 Pictures 文件夹，其他放根目录 |
 | 模式二 | `指定位置` —— 所有文件放进选定的文件夹 |
-| 确认按钮 | `使用此位置` |
+| 确认按钮 | `使用此位置`（智能分类模式下为 `使用智能分类`） |
 | 设置页恢复 | `恢复智能分类` |
 | 新建文件夹失败 | `这台电视不支持在电视上新建文件夹` |
 | 指定目录失效降级 | `指定的位置已不在电视上，文件已放到电视根目录` |
 | 未连接点 chip | `先连接电视才能选择存放位置` |
-| 上传到这里完成 | `N 个文件即将存到 电视剧/庆余年2` |
-| 指定模式入队（全局，D3） | `N 个文件即将存到 庆余年2`（与批级同文案；智能分类模式不加此 toast） |
+| 指定模式入队（全局或批级） | `N 个文件即将存到 电视剧/庆余年2`——去开头斜杠的完整层级，与队列卡片「将存到 X/」、chip 悬停提示同源；根目录显示「电视根目录」。智能分类模式不加此 toast |
 
 根目录在界面上统一叫"电视根目录"；层级展示保留 `/` 分隔（与现有队列卡片 `将存到 Movies/` 的处理一致，去掉开头斜杠）。
 
@@ -227,30 +229,24 @@ var recentUploadDirs: [String]?
 | 10 | 同一批文件重复拖入指定目录 | 现有"相同文件跳过/不同文件加指纹后缀"逻辑不变 |
 | 11 | 全局指定模式下入队 | toast 带落点（D3）；chip、toast、卡片「将存到 X/」三处可见同一落点 |
 
-## 10. 技术落点（给开发，简述）
+## 10. 实现落点
 
-| 文件 | 改动 |
+| 文件 | 内容 |
 |---|---|
-| `TVStore.swift` | `TVPersistState` 加 `customUploadDir` / `recentUploadDirs` + setter |
-| `QueueModel.swift` | `QueueItem` 加 `dirOverride: String?` |
-| `QueueService.swift` | `addUploads(urls, targetDir:)` 带批级目标；`chooseUploadDir` 改为 `dirOverride ?? targetDirProvider() ?? SmartRouting`，指定目录直列目标目录（跳过根 LIST 判存在），降级链路复用 + `onUploadFallback` 回调供 toast；卡片级 `changeTargetDir` 首版不做（D2） |
-| `RemoteDirPickerView.swift`（新增） | §5.2 弹窗：模式单选 + 面包屑 + 目录列表 + 最近位置 + 新建文件夹（按 `caps.mkdir` 显示，D1）；数据源 `TVFileService.list`；sheet 呈现仿 `SettingsController` |
-| `MainWindow.swift`（`HeaderBar`:72） | 新增存放位置 chip |
-| `TVBrowserView.swift`（`GlassActionBar`:737） | 「上传到这里」按钮 → `PickService.chooseMedia` → `addUploads(targetDir: 当前目录)` |
-| `QueueView.swift`（destLabel:452） | 首版保持只读「将存到 X/」（卡片级改位置 defer V1.1，D2） |
-| `SettingsView.swift`（:66） | 存放位置区块交互化 |
-| `AppCoordinator.swift` | 装配：chip 状态、`targetDirProvider`、picker 呈现与回调、recent 记录；指定模式入队 toast 带落点（D3） |
+| `TVStore.swift` | `TVPersistState.customUploadDir` / `recentUploadDirs` 及其 setter |
+| `QueueModel.swift` | `QueueItem.dirOverride`（随 `queue.json` 持久化） |
+| `QueueService.swift` | `addUploads(_:targetDir:)`；两层解析 `dirOverride ?? targetDirProvider() ?? SmartRouting`；指定目录直列目标目录；失效降级链路 + `onUploadFallback` 回调 |
+| `RemoteDirPickerView.swift` | §5.2 弹窗 |
+| `MainWindow.swift` | 顶栏的存放位置 chip（`LocationChip`） |
+| `TVBrowserView.swift` | 右下角「上传到这里」→ `PickService.chooseMedia` → `addUploads(targetDir: 当前目录)` |
+| `QueueView.swift` | 卡片只读的「将存到 X/」 |
+| `SettingsView.swift` | 设置页「存放位置」区块 |
+| `AppCoordinator.swift` | 装配：`targetDirProvider`、选择器呈现与回调、最近位置记录、指定模式入队 toast |
 
-## 11. 测试要点
+## 11. 测试
 
-- 目标解析两层优先级（批级 dirOverride / 全局指定 / 智能分类回归——现有 `testSmartRouting` 等用例必须原样全绿；卡片级首版不做，D2）。
-- 指定目录不存在：MKD 成功 → 创建后直传；MKD 550 → 回根目录 + 降级回调触发。
-- 混合批次全部进指定目录。
-- `TVPersistState` round-trip 含新字段；`recentUploadDirs` 去重/最新在前/上限 5。
-- 队列持久化恢复后 `dirOverride` 不丢。
-- MKD 按钮门控与落点 toast 属 UI 行为，headless 测不到：演示模式手动走查（`useMockEngine` 且 mock mkdir=true 时按钮在、mkdir=false 时隐藏，D1）；指定模式入队 toast 文案走查（D3）。测不到的项如实标注，不写不可达守卫测试。
-
-验证方式：`make test` 全绿；演示模式（`useMockEngine`，mock 支持建目录）手动走查 §5 全部入口；`MITV_DATA_DIR` 隔离冒烟；可选真机回归 MKD 550 降级与 GBK 目录名。
+- 自动化（`make test`，`ServiceTests_B`）：两层解析与混合批次 `testExplicitTargetDirRouting`；失效降级 `testCustomTargetDegradation`；持久化 `testUploadTargetPersistence` / `testQueueItemDirOverrideRoundTrip`。
+- 手动走查（无头快照测不到，见 `docs/KNOWN_ISSUES.md`「待人工验证」）：新建文件夹按钮的两态门控、指定模式入队 toast、chip 悬停提示、选择器内的各项交互。
 
 ## 12. 决策记录（v2 闭合，2026-11-19）
 
@@ -264,4 +260,6 @@ var recentUploadDirs: [String]?
 | D6 | 指定目录失效降级终点 = 电视根目录 | 单一可预期行为 + toast 告知；失败时刻再引入类型分流是用户没要求的第二次决策 |
 | D7 | 设置页存放位置区块保持可操作（与 chip 同源） | 同一全局状态的不同门，不新增概念；符合「配置最后」但不构成新认知负担 |
 
-原 v1 三个开放问题对应 D4/D5/D6，均按上表闭合；v1 的「卡片级全做」「新建文件夹始终显示」被 D2/D1 推翻。
+## 13. 未做的部分
+
+卡片级改存放位置（D2）与「上传到这里」的照片图库入口（D5）留待 V1.1，见 `docs/KNOWN_ISSUES.md`。

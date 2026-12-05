@@ -1,12 +1,19 @@
 #!/bin/bash
-# MiTV Helper · FTP 引擎端到端测试（ARCHITECTURE.md §5 E2E）
+# MiTV Helper · FTP 引擎端到端测试（ARCHITECTURE.md §8 E2E）
+#
+# 依赖：pyftpdlib。系统 python3 缺它时脚本会自动 pip3 install --user。
+# 不想装进系统 Python：建一个临时 venv，把它的 bin 放到 PATH 前面再跑——
+#   python3 -m venv /tmp/mitv-e2e-venv
+#   /tmp/mitv-e2e-venv/bin/python -m pip install --index-url https://pypi.org/simple pyftpdlib
+#   PATH=/tmp/mitv-e2e-venv/bin:$PATH scripts/ftp_e2e.sh
+# （显式用官方源：本机 pip 全局配置指向的国内镜像偶尔会返回 403，表现为 No matching distribution found。）
 #
 # 服务器：pyftpdlib（pip3 install --user）@ 127.0.0.1:2122，匿名读写，允许 DELE/RNFR/RNTO/MKD。
 # 关键配置：handler.encoding = "gbk" —— 模拟电视端（SwiFTP）行为：
 #   引擎按 GBK 发命令 → 服务器按 GBK 解码 → 落盘自动转 UTF-8 存储 → LIST 再按 GBK 编码返回。
 #   （本机 APFS 拒绝非 UTF-8 字节文件名，GBK 落盘必须经服务端转码；这与电视端"GBK 通道+自有存储"等价。）
 # 工作目录：/tmp/mitv-e2e-<pid>/（remote=服务器根，local=客户端素材）
-# 退出码：0 = 全部通过；1 = 有失败。临时目录记录于 docs/DELETE_PENDING_A.md。
+# 退出码：0 = 全部通过；1 = 有失败。全绿时自清理工作目录；失败时保留供排查。
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
