@@ -747,10 +747,9 @@ final class QueueService {
         // inflight 必须在此刻现算：clash 判定经过指纹/远端前缀多次异步 hop，
         // finalize 时的快照里看不见 hop 期间其他项的占位 → 会并发 STOR 同一远端名
         let allNames = SmartRouting.existingNames(entries: dirList).union(occupiedUploadNames(dir: dir, excluding: id))
-        // 顺延后缀可能把名字推过 NAME_MAX → 定名后再按 GBK 字节截断
-        let unique = NameCodec.capped(NameCodec.uniqued(remoteName, existing: allNames, caseInsensitive: true)).name
+        let unique = NameCodec.uniqued(remoteName, existing: allNames, caseInsensitive: true)
         items[idx].remoteDir = dir
-        items[idx].remotePath = dir == "/" ? "/" + unique : dir + "/" + unique
+        items[idx].remotePath = SmartRouting.remotePath(name: unique, dir: dir)
         items[idx].needsNameMapping = needsMapping
         // 首传强制整传 STOR（resume=false）：resume=true 时同名旧文件更小会被 APPE 拼接出坏文件
         // （首传撞名只可能覆盖，覆盖后是完整好文件；拼接是双输）。续传（重试/暂停恢复/重启恢复，

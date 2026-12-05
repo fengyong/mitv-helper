@@ -14,15 +14,11 @@ enum SmartRouting {
         }
     }
 
-    /// 决定最终远端完整路径：GBK 兼容映射 + 重名顺延。
-    /// 返回 (完整路径, 远端名, 是否发生了兼容命名映射)。
-    static func remoteTarget(displayName: String,
-                             dir: String,
-                             existingNames: Set<String>) -> (path: String, name: String, needsMapping: Bool) {
-        let mapped = NameCodec.remoteName(for: displayName)
-        let unique = NameCodec.uniqued(mapped.remote, existing: existingNames)
-        let path = dir == "/" ? "/" + unique : dir + "/" + unique
-        return (path, unique, mapped.needsMapping)
+    /// 定好的远端名落到目录：完整路径（根目录不产生双斜杠）。
+    /// 顺延后缀可能把名字推过 NAME_MAX，所以定名之后、落盘之前再按 GBK 字节截断一次。
+    static func remotePath(name: String, dir: String) -> String {
+        let final = NameCodec.capped(name).name
+        return dir == "/" ? "/" + final : dir + "/" + final
     }
 
     /// 一次取回远端目录内已有文件名集合（供重名顺延）

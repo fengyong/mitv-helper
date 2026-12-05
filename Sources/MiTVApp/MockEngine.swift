@@ -183,22 +183,19 @@ final class MockEngine: TransferEngine {
                 DispatchQueue.main.async { completion(.failure(EngineError.remoteNotFound(remotePath))) }
                 return
             }
-            // Mock：立即写盘（内容为可重复的伪随机块），一次最终进度
-            let data = MockEngine.sampleData(size: Int(min(size, 64 * 1024 * 1024)), seed: Int(truncatingIfNeeded: remotePath.hashValue))
+            // Mock：立即写盘（内容为可重复的伪随机块，单文件上限 64MB），一次最终进度
+            let written = Int64(min(size, 64 * 1024 * 1024))
+            let data = MockEngine.sampleData(size: Int(written), seed: Int(truncatingIfNeeded: remotePath.hashValue))
             do {
-                if size <= 64 * 1024 * 1024 {
-                    try data.write(to: localURL)
-                } else {
-                    try data.write(to: localURL) // Mock 树中文件不超此限
-                }
+                try data.write(to: localURL)
             } catch {
                 DispatchQueue.main.async { completion(.failure(EngineError.ioError(error.localizedDescription))) }
                 return
             }
             DispatchQueue.main.async {
-                onProgress?(TransferProgress(bytes: size, totalBytes: size, bytesPerSecond: 0))
+                onProgress?(TransferProgress(bytes: written, totalBytes: written, bytesPerSecond: 0))
             }
-            DispatchQueue.main.async { completion(.success(size)) }
+            DispatchQueue.main.async { completion(.success(written)) }
         }
     }
 

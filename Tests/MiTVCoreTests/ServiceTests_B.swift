@@ -155,19 +155,22 @@ enum ServiceTests_B {
         assertEqual(SmartRouting.destinationDir(kind: .image), "/Pictures", "图片恒定→Pictures")
         assertEqual(SmartRouting.destinationDir(kind: .other), "/", "其他→根")
 
-        // GBK 兼容映射 + 重名顺延
+        // 定名落到目录 = 生产路径（QueueService.beginUpload）调用的同一个函数
+        assertEqual(SmartRouting.remotePath(name: "b.mp4", dir: "/"), "/b.mp4", "根目录路径无重复斜杠")
+        assertEqual(SmartRouting.remotePath(name: "周岁 (2).mp4", dir: "/Movies"), "/Movies/周岁 (2).mp4", "子目录路径由目录+名拼接")
+        let longName = String(repeating: "长", count: 130) + ".mp4" // 260 字节 GBK，超过 NAME_MAX（255）
+        let capped = SmartRouting.remotePath(name: longName, dir: "/Movies")
+        assertTrue(capped.hasPrefix("/Movies/") && capped.hasSuffix(".mp4") && !capped.contains(longName), "超长名落盘前按 GBK 字节截断、保留扩展名")
+
+        // 定名的三个环节（与生产同参）：GBK 兼容映射 → 大小写不敏感的重名顺延
         let existing: Set<String> = ["周岁.mp4", "a.mp4"]
-        let r1 = SmartRouting.remoteTarget(displayName: "周岁.mp4", dir: "/Movies", existingNames: existing)
-        assertEqual(r1.path, "/Movies/周岁 (2).mp4", "重名顺延")
-        assertFalse(r1.needsMapping, "中文 GBK 可表示，无需映射")
-
-        let r2 = SmartRouting.remoteTarget(displayName: "生日🎉.mp4", dir: "/Movies", existingNames: [])
-        assertFalse(r2.name.contains("🎉"), "emoji 被替换")
-        assertTrue(r2.needsMapping, "标记需要映射")
-        assertEqual(r2.path, "/Movies/" + r2.name, "路径由目录+名拼接")
-
-        let r3 = SmartRouting.remoteTarget(displayName: "b.mp4", dir: "/", existingNames: [])
-        assertEqual(r3.path, "/b.mp4", "根目录路径无重复斜杠")
+        let mapped = NameCodec.remoteName(for: "周岁.mp4")
+        assertFalse(mapped.needsMapping, "中文 GBK 可表示，无需映射")
+        assertEqual(NameCodec.uniqued(mapped.remote, existing: existing, caseInsensitive: true), "周岁 (2).mp4", "重名顺延")
+        assertEqual(NameCodec.uniqued("A.MP4", existing: existing, caseInsensitive: true), "A (2).MP4", "顺延判定大小写不敏感（FAT U 盘）")
+        let emoji = NameCodec.remoteName(for: "生日🎉.mp4")
+        assertFalse(emoji.remote.contains("🎉"), "emoji 被替换")
+        assertTrue(emoji.needsMapping, "标记需要映射")
 
         // 同名不同内容 → 原名 + md5 前 8 位
         assertEqual(SmartRouting.md5SuffixedName("a.mp4", digest8: "1b2c3d4e"), "a-1b2c3d4e.mp4", "md5 后缀名")
