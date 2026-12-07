@@ -37,11 +37,13 @@ make appbundle  # 打包 dist/MiTVHelper.app（装到 /Applications 即可）
 2. **推送一律用 `fengyong` 账号,走 SSH**
 
    ```bash
-   ssh -T git@github.com                                            # 必须回 Hi fengyong!
-   git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/<分支>
+   ssh -T git@github-fengyong                                      # 必须回 Hi fengyong!
+   git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/<分支>
    ```
 
-   这台机器的默认 SSH 身份就是 `fengyong`(2026-12-06 核对),不需要额外的 Host 别名。
+   这台机器的默认 SSH 身份,
+   对本仓库**没有写权限**。`fengyong` 用的是独立密钥 + Host 别名 `github-fengyong`,
+   推送必须走这个别名(2026-12-07 核对)。
    本机没有配置 git 的提交身份,提交时带上
    `-c user.name=fengyong -c user.email=fengyong@ustc.edu`。`gh` 已登录 `fengyong`。
 

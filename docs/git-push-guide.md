@@ -55,22 +55,23 @@ deepseek/DeepSeek-Flash test: 补一轮契约用例
 ### 规则二 · 推送一律用 `fengyong` 账号，走 SSH
 
 ```bash
-ssh -T git@github.com                                            # 必须回 Hi fengyong!
-git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main
+ssh -T git@github-fengyong                                      # 必须回 Hi fengyong!
+git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main
 ```
 
-本机现状（2026-12-06 实测）：
+本机现状（2026-12-07 实测）：
 
-- **默认 SSH 身份就是 `fengyong`**（`ssh -T git@github.com` → `Hi fengyong!`）。所以直接用 `git@github.com:` 地址，它也就是 `origin` 指向的地址。
-- 写权限挂在 `fengyong` 账号上。`git push --dry-run git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main` 回 `Everything up-to-date`，就说明可推。
-- 本机没有配置任何 URL 改写（`git config --global --get-regexp '^url\.'` 为空），也没有 `~/.ssh/config`。
+ - **默认 SSH 身份对本仓库没有写权限**。必须走 `github-fengyong` 别名。
+- `fengyong` 用独立密钥 `~/.ssh/id_ed25519_fengyong` + `~/.ssh/config` 里的 Host 别名 `github-fengyong`，与默认身份隔离。
+- 写权限挂在 `fengyong` 账号上。`git push --dry-run git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main` 回 `Everything up-to-date`，就说明可推。
+- 本机 `~/.gitconfig` 有一条 `url.git@github.com:.insteadof = https://github.com/` 全局改写，所以 https 地址也会落到默认身份；已另加一条更长的 `url.git@github-fengyong:.insteadof = https://github.com/fengyong/`，让 `fengyong` 命名空间的 https clone 走别名。
 - git 操作一律走 SSH：HTTPS 到 `github.com` 在这条网络下时通时不通（连接超时），SSH 稳定。
 
-> **旧命令不要再抄。** 2026-11-22 版指南写的是「默认身份是 ``，用别名 `github-fengyong` 推送」。
-> 那套配置（`~/.ssh/config` 里的 `Host github-fengyong`、`~/.ssh/id_ed25519_fengyong`）在本机已经不存在，
-> 照抄 `git@github-fengyong:…` 会报 `Could not resolve hostname github-fengyong`。
+> **旧命令不要再抄。** 2026-12-06 版指南写的是「默认身份是 `fengyong`，直接用 `git@github.com:` 地址」，
+> 那是另一台机器的状态。在本机上那样推会得到
+>  `ERROR: Permission to fengyong/mitv-helper.git denied`。
 > 规则没变（必须以 `fengyong` 身份推），命令以本节为准。
-> 在一台默认身份**不是** `fengyong` 的机器上，先按 §2.2 / §2.3 配专属 key 和 Host 别名，再用别名地址 `git@github-fengyong:fengyong/mitv-helper.git` 推送。
+> 在一台默认身份**就是** `fengyong` 的机器上，才可以直接用 `git@github.com:fengyong/mitv-helper.git`。
 
 ### 两条规则合起来的完整命令
 
@@ -78,7 +79,7 @@ git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main
 git add <显式文件路径>                             # 别用 git add -A，会误吞别人在制品
 git -c user.name=fengyong -c user.email=fengyong@ustc.edu commit \
     -m "zcode/GLM-5.4 fix: 一句话说清做了什么" -m "为什么这么改"      # 身份见 §2.6
-git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main
+git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main
 ```
 
 ---
@@ -99,7 +100,7 @@ git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main
 清理遗留的过期分支之前，先核对它没有独有提交：
 
 ```bash
-git fetch --prune git@github.com:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"
+git fetch --prune git@github-fengyong:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"
 gh api repos/fengyong/mitv-helper/branches --jq '.[].name'        # 远端现在有哪些分支
 git rev-list --left-right --count main...origin/<分支>              # 左 = main 独有，右 = 该分支独有
 git merge-base --is-ancestor origin/<分支> main && echo "已完全包含，可删"
@@ -120,7 +121,7 @@ gh api -X DELETE repos/fengyong/mitv-helper/git/refs/heads/<分支>
 
 ```bash
 git remote -v
-# origin  git@github.com:fengyong/mitv-helper.git (fetch/push)
+# origin  git@github-fengyong:fengyong/mitv-helper.git (fetch/push)
 ```
 
 写权限挂在 `fengyong` 账号上。需要用自己的身份推别的分支时，让维护者把你加成
@@ -129,7 +130,7 @@ git remote -v
 
 ### 2.2 `fengyong` 账号的 SSH key
 
-本机当前用的是默认 key `~/.ssh/id_ed25519`（已登记在 `fengyong` 账号下，`ssh -T git@github.com` 回 `Hi fengyong!`）。
+本机用独立密钥 `~/.ssh/id_ed25519_fengyong`（登记在 `fengyong` 账号下，`ssh -T git@github-fengyong` 回 `Hi fengyong!`）。
 
 换一台新机器，或者默认身份不是 `fengyong` 时，从零配一把专属 key：
 
@@ -139,7 +140,7 @@ ssh-keygen -t ed25519 -C "fengyong" -f ~/.ssh/id_ed25519_fengyong
 cat ~/.ssh/id_ed25519_fengyong.pub
 ```
 
-### 2.3 配一个专属 Host 别名（仅当默认身份不是 `fengyong`）
+### 2.3 配一个专属 Host 别名（**本机已配好**）
 
 编辑 `~/.ssh/config`：
 
@@ -152,13 +153,13 @@ Host github-fengyong
 ```
 
 `IdentitiesOnly yes` 是关键：不加的话 SSH 可能先拿默认 key 去试，身份就串到别的账号去了。
-配好之后，规则二里的地址换成 `git@github-fengyong:fengyong/mitv-helper.git`。
+配好之后，规则二里的地址用 `git@github-fengyong:fengyong/mitv-helper.git`。
 
 ### 2.4 验证身份（关键一步）
 
 ```bash
-ssh -T git@github.com          # 必须回 Hi fengyong!
-git push --dry-run git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main   # Everything up-to-date
+ssh -T git@github-fengyong    # 必须回 Hi fengyong!
+git push --dry-run git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main   # Everything up-to-date
 ```
 
 如果第一条显示的账号不是 `fengyong`，直接 `git push` 会得到
@@ -194,7 +195,7 @@ git -c user.name=fengyong -c user.email=fengyong@ustc.edu commit -m "<前缀> fi
 
 ```bash
 # 1. 拉最新基线；远端有新提交时把自己的改动接上去（工作区有未提交改动时先提交或 stash）
-git fetch --prune git@github.com:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"
+git fetch --prune git@github-fengyong:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"
 git rebase origin/main
 
 # 2. 改代码 → 本地验证（见第 4 节）→ 提交
@@ -203,7 +204,7 @@ git add <显式文件路径>
 git -c user.name=fengyong -c user.email=fengyong@ustc.edu commit -m "<工具/模型> fix: 一句话说清做了什么" -m "正文讲为什么"
 
 # 3. 推送到 main
-git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main
+git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main
 ```
 
 确需切短分支时（见 §1）：
@@ -211,7 +212,7 @@ git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main
 ```bash
 git switch -c fix/my-change origin/main
 # …提交同上…
-git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/fix/my-change
+git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/fix/my-change
 gh pr create --base main --head fix/my-change --title "<标题>" --body "<正文>"
 # 合回 main 之后删掉分支（远端 + 本地）
 gh api -X DELETE repos/fengyong/mitv-helper/git/refs/heads/fix/my-change && git branch -d fix/my-change
@@ -220,10 +221,10 @@ gh api -X DELETE repos/fengyong/mitv-helper/git/refs/heads/fix/my-change && git 
 需要把别人的新提交接进来时：
 
 ```bash
-git fetch --prune git@github.com:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"
+git fetch --prune git@github-fengyong:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"
 git rebase origin/main      # 不要 merge
 # 有冲突就解决后 git add + git rebase --continue
-git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/fix/my-change
+git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/fix/my-change
 ```
 
 > **为什么不加 `-u`**：`git push -u <URL>` 会把 `branch.<名字>.remote` 写成那个 URL。
@@ -312,7 +313,7 @@ PR 正文写三件事：改了什么、为什么改、怎么验证的（测试�
 说明你用的是**别人的 SSH 身份**。
 
 ```bash
-ssh -T git@github.com        # 看它回显的是谁，应该是 fengyong
+ssh -T git@github-fengyong    # 看它回显的是谁，应该是 fengyong
 ```
 
 不是 `fengyong` 就按 §2.2 / §2.3 配好专属 key，再用对应的地址推。
@@ -320,15 +321,15 @@ ssh -T git@github.com        # 看它回显的是谁，应该是 fengyong
 
 ### 7.2 `Could not resolve hostname github-fengyong`
 
-命令里用了本机不存在的别名（2026-11-22 旧版指南的写法）。本机默认身份已是 `fengyong`，
-把地址换成 `git@github.com:fengyong/mitv-helper.git` 即可。
+命令里用了本机不存在的别名。本机已配 `github-fengyong`（见 §2.3），
+`origin` 也已指向 `git@github-fengyong:fengyong/mitv-helper.git`，直接 `git push` 即可。
 
 ### 7.3 `Recv failure: Operation timed out` / `Failed to connect to github.com port 443`
 
 这是 HTTPS 链路的问题：`github.com` 的 443 在这条网络下时通时不通，SSH 是通的。
 
 ```bash
-ssh -T git@github.com        # 通 → 一律走 SSH，别折腾 HTTP/1.1 或代理
+ssh -T git@github-fengyong  # 通 → 一律走 SSH，别折腾 HTTP/1.1 或代理
 ```
 
 换成 SSH 地址即可，不需要设置代理。
@@ -342,9 +343,9 @@ ssh -T git@github.com        # 通 → 一律走 SSH，别折腾 HTTP/1.1 或代
 远程有你没有的提交。
 
 ```bash
-git fetch --prune git@github.com:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"
+git fetch --prune git@github-fengyong:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"
 git rebase origin/main
-git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main
+git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main
 ```
 
 **永远不要用 `--force` 去碾压**（见第 8 节）。
@@ -374,10 +375,10 @@ git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main
 | 我想…… | 命令 |
 |---|---|
 | 提交（带工具 / 模型前缀） | `git -c user.name=fengyong -c user.email=fengyong@ustc.edu commit -m "zcode/GLM-5.4 fix: 一句话说清做了什么"` |
-| 确认推送身份 | `ssh -T git@github.com` → 期望 `Hi fengyong!` |
-| 推送到 main | `git push git@github.com:fengyong/mitv-helper.git HEAD:refs/heads/main` |
+| 确认推送身份 | `ssh -T git@github-fengyong` → 期望 `Hi fengyong!` |
+| 推送到 main | `git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main` |
 | 开 PR（仅短分支） | `gh pr create --base main` |
-| 拉最新基线 | `git fetch --prune git@github.com:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"` |
+| 拉最新基线 | `git fetch --prune git@github-fengyong:fengyong/mitv-helper.git "+refs/heads/*:refs/remotes/origin/*"` |
 | 把基线接进来 | `git rebase origin/main` |
 | 提交前自检 | `make test && make typecheck` |
 | 看远端有哪些分支 | `gh api repos/fengyong/mitv-helper/branches --jq '.[].name'` |
