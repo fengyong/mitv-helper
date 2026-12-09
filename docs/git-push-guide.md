@@ -61,7 +61,7 @@ git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main
 
 本机现状（2026-12-07 实测）：
 
- - **默认 SSH 身份对本仓库没有写权限**。必须走 `github-fengyong` 别名。
+- **默认 SSH 身份对本仓库没有写权限**。必须走 `github-fengyong` 别名。
 - `fengyong` 用独立密钥 `~/.ssh/id_ed25519_fengyong` + `~/.ssh/config` 里的 Host 别名 `github-fengyong`，与默认身份隔离。
 - 写权限挂在 `fengyong` 账号上。`git push --dry-run git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main` 回 `Everything up-to-date`，就说明可推。
 - 本机 `~/.gitconfig` 有一条 `url.git@github.com:.insteadof = https://github.com/` 全局改写，所以 https 地址也会落到默认身份；已另加一条更长的 `url.git@github-fengyong:.insteadof = https://github.com/fengyong/`，让 `fengyong` 命名空间的 https clone 走别名。
@@ -69,7 +69,7 @@ git push git@github-fengyong:fengyong/mitv-helper.git HEAD:refs/heads/main
 
 > **旧命令不要再抄。** 2026-12-06 版指南写的是「默认身份是 `fengyong`，直接用 `git@github.com:` 地址」，
 > 那是另一台机器的状态。在本机上那样推会得到
->  `ERROR: Permission to fengyong/mitv-helper.git denied`。
+> `ERROR: Permission to fengyong/mitv-helper.git denied`。
 > 规则没变（必须以 `fengyong` 身份推），命令以本节为准。
 > 在一台默认身份**就是** `fengyong` 的机器上，才可以直接用 `git@github.com:fengyong/mitv-helper.git`。
 
